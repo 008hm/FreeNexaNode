@@ -16,7 +16,7 @@
 
 ## 说明
 
-- 订阅默认只有直连一条。确认域名走 Cloudflare 前置后,可用环境变量 `YX` 加优选入口,格式 `IP:端口,IP:端口`(端口可省,默认 443)。
+- 订阅含 XHTTP 直连、WS 直连和 Cloudflare 优选入口共 55 个节点(域名走 CF 前置)。注意:NexaCloud 反代下 WS 数据面不通,请优先用 XHTTP 节点。环境变量 `YX` 可覆盖优选列表,格式 `IP:端口,IP:端口`(端口可省,默认 443)。
 - `/healthz` 是健康检查接口。
 - 首页是普通小站页面,节点路径只有知道 UUID 的人能访问。
 - Xray-core 版本在 `scripts/download-xray.js` 里固定并校验 SHA256,升级改 `XRAY_VERSION` 即可。
