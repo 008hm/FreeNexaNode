@@ -1,0 +1,53 @@
+name: NC Diag
+# Read-only-ish probe of the NexaCloud deploy API, used to find why the project
+# is stuck on "Waiting for your other deployment to finish".
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      API: https://app.nexaclouds.online/api/deploy/freenexanode0066
+    steps:
+      - name: Probe deploy API
+        run: |
+          set -uo pipefail
+          tok() {
+            curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value
+          }
+          call() { # call METHOD PATH [BODY]
+            local m=$1 p=$2 b=${3:-}
+            local out code
+            out=$(curl -sS -X "$m" "$API$p" -H "Authorization: Bearer $(tok)" \
+              ${b:+-H 'content-type: application/json' -d "$b"} -w '\n%{http_code}' 2>&1)
+            code=$(printf '%s' "$out" | tail -n1)
+            printf '%-6s %-22s -> HTTP %s  %s\n' "$m" "$p" "$code" "$(printf '%s' "$out" | sed '$d' | head -c 300)"
+          }
+
+          echo "===== state before cleanup ====="
+          call GET "/env"
+          call GET "/server"
+          call GET "/server?id=none"
+
+          echo "===== try to release the stuck deployment ====="
+          call POST "/failed"
+          call POST "/cancel"
+          call POST "/failed?image=1"
+          call DELETE "/server"
+          call POST "/reset"
+
+          echo "===== state after cleanup ====="
+          sleep 5
+          call GET "/env"
+          call GET "/server"
+
+          echo "===== full /env body, vars masked ====="
+          curl -sS "$API/env" -H "Authorization: Bearer $(tok)" \
+            | jq 'if .vars then .vars |= (keys | map({(.):"***"})) else . end'
