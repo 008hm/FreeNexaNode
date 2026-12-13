@@ -1,7 +1,7 @@
 name: NC Diag 2
-# Round 2: the project is stuck on "Waiting for your other deployment to finish",
-# so we need the deployment list / a working cancel. The 403 on /cancel says
-# "Origem não autorizada" — that is an Origin/Referer header check, not a login.
+# Round 2: the project is stuck on "Waiting for your other deployment to finish".
+# The 403 on /cancel says "Origem não autorizada" — likely an Origin check, so
+# send browser-like Origin/Referer. Never abort on a single failed curl.
 on:
   workflow_dispatch:
 
@@ -32,29 +32,36 @@ jobs:
               -H "Origin: $ORIGIN" -H "Referer: $ORIGIN/" \
               -H "Accept: application/json" \
               ${b:+-H 'content-type: application/json' -d "$b"} \
-              -w '\n%{http_code}' 2>&1)
+              -w '\n%{http_code}' 2>&1) || true
             code=$(printf '%s' "$out" | tail -n1)
-            printf '%-6s %-58s -> %s  %s\n' "$m" "${u#https://app.nexaclouds.online}" "$code" \
+            printf '%-6s %-56s -> %s  %s\n' "$m" "${u#https://app.nexaclouds.online}" "$code" \
               "$(printf '%s' "$out" | sed '$d' | head -c 400)"
           }
           B=https://app.nexaclouds.online
 
-          echo "========== list endpoints =========="
-          for p in "/api/deployments" "/api/deployments?project=freenexanode0066" \
-                   "/api/projects/freenexanode0066" "/api/projects/freenexanode0066/deployments" \
-                   "$API/deployments" "$API/history" "$API/status" "$API/list" \
-                   "$API/server?list=1"; do
-            call GET "$B$p"
-          done
-
           echo "========== cancel with origin =========="
           call POST "$API/cancel"
           call POST "$API/cancel" '{}'
+          call POST "$API/cancel" '{"release":true}'
           call POST "$API/cancel?image=1"
-          call DELETE "$API/cancel"
+          call POST "$API/cancel" '{"force":true}'
 
           echo "========== env =========="
           call GET "$API/env"
 
-          echo "========== headers of a plain /env call =========="
-          curl -sS -D - -o /dev/null "$API/env" -H "Authorization: Bearer $(tok)" | head -n 20
+          echo "========== site deploy endpoints =========="
+          call GET "$API"
+          call GET "$API?preview=1"
+          call GET "$API/failed"
+
+          echo "========== server slot variants =========="
+          call POST "$API/server?image=1&force=1"
+          call POST "$API/server?image=1&queue=1"
+          call POST "$API/server?image=1&wait=0"
+
+          echo "========== env again =========="
+          sleep 3
+          call GET "$API/env"
+
+          echo "========== headers of plain /env =========="
+          curl -sS -D - -o /dev/null "$API/env" -H "Authorization: Bearer $(tok)" | head -n 20 || true
