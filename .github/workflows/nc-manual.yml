@@ -47,13 +47,23 @@ jobs:
       - name: Read project env from NexaCloud
         run: |
           set -euo pipefail
-          oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
+          oidc() {
+            curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value
+          }
+          res=""
           for i in $(seq 1 40); do
-            res=$(curl -sS -H "Authorization: Bearer $oidc" "$DEPLOY_API/env")
-            [ "$(echo "$res" | jq -r '.wait // false')" = "true" ] || break
-            echo "::notice::$(echo "$res" | jq -r '.message')"
-            sleep 15
-            oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
+            res=$(curl -sS -H "Authorization: Bearer $(oidc)" "$DEPLOY_API/env" 2>/dev/null || true)
+            wait=$(echo "$res" | jq -r '.wait // false' 2>/dev/null || echo false)
+            ready=$(echo "$res" | jq -r '.build.server // false' 2>/dev/null || echo false)
+            if [ "$wait" = "true" ]; then
+              echo "::notice::$(echo "$res" | jq -r '.message')"
+              sleep 15
+              continue
+            fi
+            if [ "$ready" = "true" ]; then break; fi
+            echo "env endpoint not ready (try $i): $(echo "$res" | head -c 200)"
+            sleep 20
           done
           if [ "$(echo "$res" | jq -r '.build.server // false')" != "true" ]; then
             echo "::error::This project is not configured as a server app ($res)"; exit 1
@@ -95,39 +105,52 @@ jobs:
           cfg=$(jq -cn --argjson n "$(cat nexacloud.json 2>/dev/null || echo null)" --argjson v "$(cat vercel.json 2>/dev/null || echo null)" '{nexacloud:$n,vercel:$v}' | base64 -w0)
 
           create() {
-            local token=$1 res
-            res=$(curl --fail-with-body -sS -X POST "$DEPLOY_API/server?image=1" -H "Authorization: Bearer $token")
-            echo "$res"
+            curl -sS -X POST "$DEPLOY_API/server?image=1" -H "Authorization: Bearer $1" || true
           }
 
-          token=$(oidc)
-          res=$(create "$token")
-          id=$(echo "$res" | jq -r .deploymentId)
-          echo "::notice::deployment $id"
+          # Step 1: ask the platform for a deployment slot. This call 503s during an
+          # outage too, so it needs the same retry treatment as the upload.
+          res=""; id=""
+          for attempt in $(seq 1 15); do
+            token=$(oidc)
+            raw=$(create "$token" 2>/dev/null || true)
+            id=$(echo "$raw" | jq -r '.deploymentId // empty' 2>/dev/null || true)
+            if [ -n "$id" ] && [ "$id" != "null" ]; then
+              res="$raw"
+              echo "::notice::deployment $id (create attempt $attempt)"
+              break
+            fi
+            id=""
+            echo "create attempt $attempt failed: $(echo "$raw" | head -c 200)"
+            sleep 20
+          done
+          if [ -z "$id" ]; then
+            echo "::error::NexaCloud did not hand out a deployment slot for ~5 minutes (platform side)"; exit 1
+          fi
 
+          # Step 2: upload the image; refresh the slot if the ticket goes stale.
           uploaded=0
           for attempt in $(seq 1 12); do
             upload_url=$(echo "$res" | jq -r .uploadUrl)
             ticket=$(echo "$res" | jq -r .ticket)
-            code=$(curl -sS -o "$RUNNER_TEMP/upload.out" -w '%{http_code}' -X POST -T "$img" "$upload_url" \
-              -H "x-nc-deployment: $id" -H "x-nc-ticket: $ticket" -H "x-nc-config: $cfg" \
-              -H "content-type: application/gzip" || true)
-            body=$(head -c 300 "$RUNNER_TEMP/upload.out" 2>/dev/null || true)
-            echo "upload attempt $attempt -> HTTP $code $body"
-            if [ "$code" = "200" ] || [ "$code" = "201" ] || [ "$code" = "204" ]; then uploaded=1; break; fi
-            if [ "$code" = "401" ] || [ "$code" = "403" ] || [ "$code" = "410" ]; then
-              echo "ticket expired, opening a new deployment"
-              token=$(oidc)
-              res=$(create "$token")
-              id=$(echo "$res" | jq -r .deploymentId)
-              echo "::notice::deployment $id (retry)"
-              sleep 10
-              continue
+            if [ -z "$upload_url" ] || [ "$upload_url" = "null" ]; then
+              echo "upload attempt $attempt: no upload url, re-creating deployment"
+            else
+              code=$(curl -sS -o "$RUNNER_TEMP/upload.out" -w '%{http_code}' -X POST -T "$img" "$upload_url" \
+                -H "x-nc-deployment: $id" -H "x-nc-ticket: $ticket" -H "x-nc-config: $cfg" \
+                -H "content-type: application/gzip" || true)
+              body=$(head -c 300 "$RUNNER_TEMP/upload.out" 2>/dev/null || true)
+              echo "upload attempt $attempt -> HTTP $code $body"
+              if [ "$code" = "200" ] || [ "$code" = "201" ] || [ "$code" = "204" ]; then uploaded=1; break; fi
             fi
-            sleep 45
+            token=$(oidc)
+            res=$(create "$token" 2>/dev/null || true)
+            newid=$(echo "$res" | jq -r '.deploymentId // empty' 2>/dev/null || true)
+            if [ -n "$newid" ] && [ "$newid" != "null" ]; then id="$newid"; echo "::notice::deployment $id (refresh)"; fi
+            sleep 40
           done
           if [ "$uploaded" != "1" ]; then
-            echo "::error::NexaCloud refused the image upload for ~25 minutes (platform side)"; exit 1
+            echo "::error::NexaCloud refused the image upload for ~8 minutes (platform side)"; exit 1
           fi
           echo "image accepted, waiting for the app to boot"
 
