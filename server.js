@@ -10,6 +10,8 @@ const { spawn } = require('child_process');
 const UUID = (process.env.UUID || '').trim();
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const XRAY_PORT = 10000;
+const XHTTP_PORT = 10001;
+const XHTTP_PATH = '/' + UUID + '-xhttp';
 const XRAY_BIN = process.env.XRAY_BIN || path.join(__dirname, 'xray', 'xray');
 const WS_PATH = '/' + UUID;
 const EARLY_DATA = 2048;
@@ -30,6 +32,17 @@ function writeConfig() {
       streamSettings: {
         network: 'ws',
         wsSettings: { path: WS_PATH, maxEarlyData: EARLY_DATA, earlyDataHeaderName: 'Sec-WebSocket-Protocol' },
+      },
+      sniffing: { enabled: true, destOverride: ['http', 'tls'] },
+    }, {
+      // XHTTP 入站:普通 HTTP 请求形态,绕开平台反代对 WebSocket 的限制
+      listen: '127.0.0.1',
+      port: XHTTP_PORT,
+      protocol: 'vless',
+      settings: { clients: [{ id: UUID }], decryption: 'none' },
+      streamSettings: {
+        network: 'xhttp',
+        xhttpSettings: { path: XHTTP_PATH, mode: 'packet-up' },
       },
       sniffing: { enabled: true, destOverride: ['http', 'tls'] },
     }],
@@ -65,10 +78,13 @@ function startXray(configFile) {
 // 订阅节点:默认只有直连一条。NexaCloud 域名是否走 Cloudflare 前置未经实测,
 // 不预置优选入口;确认走 CF 后可用环境变量 YX 自定义,格式 IP:端口,IP:端口。
 function buildNodes(host) {
-  const nodes = [{ name: 'FreeNexaNode-直连', server: host, port: 443 }];
+  const nodes = [
+    { name: 'FreeNexaNode-XHTTP', server: host, port: 443, transport: 'xhttp' },
+    { name: 'FreeNexaNode-WS', server: host, port: 443, transport: 'ws' },
+  ];
   (process.env.YX || '').split(',').map((s) => s.trim()).filter(Boolean).forEach((item, i) => {
     const m = item.match(/^(.+?)(?::(\d+))?$/);
-    if (m) nodes.push({ name: `FreeNexaNode-优选${i + 1}`, server: m[1], port: Number(m[2] || 443) });
+    if (m) nodes.push({ name: `FreeNexaNode-优选${i + 1}`, server: m[1], port: Number(m[2] || 443), transport: 'xhttp' });
   });
   return nodes;
 }
@@ -76,7 +92,9 @@ function buildNodes(host) {
 function vlessLink(node, host) {
   const params = new URLSearchParams({
     encryption: 'none', security: 'tls', sni: host, fp: 'chrome',
-    type: 'ws', host, path: `${WS_PATH}?ed=${EARLY_DATA}`,
+    type: node.transport, host,
+    path: node.transport === 'xhttp' ? XHTTP_PATH : `${WS_PATH}?ed=${EARLY_DATA}`,
+    ...(node.transport === 'xhttp' ? { mode: 'packet-up' } : {}),
   });
   const server = net.isIPv6(node.server) ? `[${node.server}]` : node.server;
   return `vless://${UUID}@${server}:${node.port}?${params.toString()}#${encodeURIComponent(node.name)}`;
@@ -86,8 +104,10 @@ function clashConfig(nodes, host) {
   const j = JSON.stringify;
   const proxies = nodes.map((n) => `  - ${j({
     name: n.name, type: 'vless', server: n.server, port: n.port, uuid: UUID, udp: true,
-    tls: true, servername: host, 'client-fingerprint': 'chrome', network: 'ws',
-    'ws-opts': { path: WS_PATH, headers: { Host: host }, 'max-early-data': EARLY_DATA, 'early-data-header-name': 'Sec-WebSocket-Protocol' },
+    tls: true, servername: host, 'client-fingerprint': 'chrome', network: n.transport,
+    ...(n.transport === 'xhttp'
+      ? { 'xhttp-opts': { path: XHTTP_PATH, host, mode: 'packet-up' } }
+      : { 'ws-opts': { path: WS_PATH, headers: { Host: host }, 'max-early-data': EARLY_DATA, 'early-data-header-name': 'Sec-WebSocket-Protocol' } }),
   })}`).join('\n');
   const names = nodes.map((n) => j(n.name)).join(', ');
   return `mixed-port: 7890
@@ -115,7 +135,8 @@ rules:
 `;
 }
 
-function singboxConfig(nodes, host) {
+function singboxConfig(allNodes, host) {
+  const nodes = allNodes.filter((n) => n.transport === 'ws');
   const outbounds = nodes.map((n) => ({
     type: 'vless', tag: n.name, server: n.server, server_port: n.port, uuid: UUID,
     tls: { enabled: true, server_name: host, utls: { enabled: true, fingerprint: 'chrome' } },
@@ -201,6 +222,18 @@ const server = http.createServer((req, res) => {
       `${base}?target=singbox`, '',
       `订阅里共 ${buildNodes(host).length} 个节点。`,
     ].join('\n'));
+  }
+  if (url.pathname.startsWith(XHTTP_PATH)) {
+    const upstream = http.request({
+      host: '127.0.0.1', port: XHTTP_PORT, method: req.method, path: req.url,
+      headers: { ...req.headers, host: req.headers.host },
+    }, (up) => {
+      res.writeHead(up.statusCode, up.headers);
+      up.pipe(res);
+    });
+    upstream.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+    req.pipe(upstream);
+    return;
   }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end(HOME_PAGE);

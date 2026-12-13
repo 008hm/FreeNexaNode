@@ -10,7 +10,7 @@
 
 ## 部署(全程点鼠标)
 
-1. 注册 NexaCloud(可用 GitHub / Google / 邮箱登录),新建项目,选择从 GitHub 导入本仓库,框架选 **Server**(有 Dockerfile 会自动识别为 Docker 容器)。
+1. 注册 NexaCloud(可用 GitHub / Google / 邮箱登录),新建项目,选择从 GitHub 导入本仓库,框架选 **Server / Node.js**(纯文件版,构建时自动下载 Xray 内核,不用 Docker)。
 2. 在项目 **Environment variables** 里添加变量:`UUID` = 你自己生成的 UUID(不要用别人的,不要截图发出来)。
 3. 点部署,等状态变 Live。打开 `https://你的项目名.nexaclouds.online/你的UUID`,页面上就是订阅链接,复制到 v2rayN / v2rayNG / Clash Verge / FlClash 添加订阅即可。
 
@@ -19,4 +19,4 @@
 - 订阅默认只有直连一条。确认域名走 Cloudflare 前置后,可用环境变量 `YX` 加优选入口,格式 `IP:端口,IP:端口`(端口可省,默认 443)。
 - `/healthz` 是健康检查接口。
 - 首页是普通小站页面,节点路径只有知道 UUID 的人能访问。
-- Xray-core 版本在 Dockerfile 里固定并校验 SHA256,升级改 `XRAY_VERSION` 即可。
+- Xray-core 版本在 `scripts/download-xray.js` 里固定并校验 SHA256,升级改 `XRAY_VERSION` 即可。
