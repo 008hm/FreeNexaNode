@@ -1,0 +1,22 @@
+# FreeNexaNode
+
+在 [NexaCloud](https://nexaclouds.online/) 免费容器上跑一个自己的 VLESS + WebSocket 节点:Node 外壳发订阅、转发连接,流量由官方 Xray-core 内核处理。
+
+## 免费额度(NexaCloud 官方,2026-12 核对)
+
+- 免费档:5 个项目、每项目 1 个自定义域名(带 HTTPS)、每月 100 万次请求、100GB 流量,无需绑卡
+- 容器在美东(US East),支持 WebSocket 长连接和后台守护进程
+- 条款未点名禁止代理/VPN(只禁违法、钓鱼、恶意软件、垃圾邮件、攻击),但免费平台政策随时可能变,请勿当长期主力
+
+## 部署(全程点鼠标)
+
+1. 注册 NexaCloud(可用 GitHub / Google / 邮箱登录),新建项目,选择从 GitHub 导入本仓库,框架选 **Server**(有 Dockerfile 会自动识别为 Docker 容器)。
+2. 在项目 **Environment variables** 里添加变量:`UUID` = 你自己生成的 UUID(不要用别人的,不要截图发出来)。
+3. 点部署,等状态变 Live。打开 `https://你的项目名.nexaclouds.online/你的UUID`,页面上就是订阅链接,复制到 v2rayN / v2rayNG / Clash Verge / FlClash 添加订阅即可。
+
+## 说明
+
+- 订阅默认只有直连一条。确认域名走 Cloudflare 前置后,可用环境变量 `YX` 加优选入口,格式 `IP:端口,IP:端口`(端口可省,默认 443)。
+- `/healthz` 是健康检查接口。
+- 首页是普通小站页面,节点路径只有知道 UUID 的人能访问。
+- Xray-core 版本在 Dockerfile 里固定并校验 SHA256,升级改 `XRAY_VERSION` 即可。
