@@ -1,0 +1,22 @@
+# Local / VPS run. The same image works on Render, Koyeb or any Docker host.
+#   echo "UUID=<your-uuid>" > .env
+#   docker compose up -d --build
+services:
+  node:
+    build: .
+    image: freenexanode:local
+    container_name: freenexanode
+    restart: unless-stopped
+    environment:
+      UUID: ${UUID:?set UUID in .env}
+      PORT: "3000"
+      # HOST: node.example.com
+      # YX: 104.16.123.96:443,172.67.186.102:443
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/healthz',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 3s
+      start_period: 15s
+      retries: 3
