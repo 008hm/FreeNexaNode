@@ -1,120 +1,162 @@
 name: NC Manual Deploy
+# Self-contained deploy for the FreeNexaNode v2 code in this fork.
+#
+# Why a separate file: NexaCloud's bot rewrites .github/workflows/nexacloud.yml
+# every time the panel syncs (it even strips workflow_dispatch), so anything we
+# add there disappears. This workflow owns its own name/path and never conflicts.
+#
+# Differences vs the generated workflow:
+#   * classic amd64 docker tar (no OCI index / provenance attestation) — the old
+#     "400 Could not load the image" came from `docker save` producing an index
+#     with an attestation manifest;
+#   * gzip -9 and a single pre-upload file, so transient 5xx answers can be
+#     retried without rebuilding;
+#   * the upload itself retries with backoff for up to ~25 minutes inside one run,
+#     so a short platform outage no longer burns a whole deployment;
+#   * readiness polling uses a fresh OIDC token every round.
+
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - server.js
+      - Dockerfile
+      - package.json
+      - scripts/**
+      - .github/workflows/nc-manual.yml
+
+concurrency:
+  group: nc-deploy
+  cancel-in-progress: false
+
 permissions:
   id-token: write
   contents: read
-  pull-requests: write
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DOMAIN: freenexanode0066.nexaclouds.online
+      DEPLOY_API: https://app.nexaclouds.online/api/deploy/freenexanode0066
     steps:
       - uses: actions/checkout@v4
-        with: { ref: "${{ github.event.client_payload.ref || github.ref }}" }
-      - name: Load settings and environment variables
+
+      - name: Read project env from NexaCloud
         run: |
-          OIDC=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
+          set -euo pipefail
+          oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
           for i in $(seq 1 40); do
-            res=$(curl -sS -H "Authorization: Bearer $OIDC" "https://app.nexaclouds.online/api/deploy/freenexanode0066/env")
-            if [ "$(echo "$res" | jq -r '.wait // false')" != "true" ]; then break; fi
+            res=$(curl -sS -H "Authorization: Bearer $oidc" "$DEPLOY_API/env")
+            [ "$(echo "$res" | jq -r '.wait // false')" = "true" ] || break
             echo "::notice::$(echo "$res" | jq -r '.message')"
             sleep 15
-            OIDC=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
+            oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
           done
-          vars=$(echo "$res" | jq -c '.vars // {}')
-          echo "$vars" > "$RUNNER_TEMP/nc-vars.json"
-          for k in $(echo "$vars" | jq -r 'keys[]'); do v=$(echo "$vars" | jq -r --arg k "$k" '.[$k]'); echo "::add-mask::$v"; echo "$k=$v" >> "$GITHUB_ENV"; done
-          echo "NC_INSTALL=$(echo "$res" | jq -r '.build.install // ""')" >> "$GITHUB_ENV"
-          echo "NC_BUILD=$(echo "$res" | jq -r '.build.build // ""')" >> "$GITHUB_ENV"
-          echo "NC_OUTPUT=$(echo "$res" | jq -r '.build.output // ""')" >> "$GITHUB_ENV"
-          echo "NC_NODE=$(echo "$res" | jq -r '.build.node // "22"')" >> "$GITHUB_ENV"
-          echo "NC_SKIP_INSTALL=$(echo "$res" | jq -r '.build.skipInstall // false')" >> "$GITHUB_ENV"
-          echo "NC_SERVER=$(echo "$res" | jq -r '.build.server // false')" >> "$GITHUB_ENV"
-          echo "NC_ROOT=$(echo "$res" | jq -r '.build.root // "."')" >> "$GITHUB_ENV"
-      - name: Build the server app and send it to NexaCloud
-        if: env.NC_SERVER == 'true'
-        id: server
-        env:
-          PREVIEW: ${{ github.event_name == 'pull_request' && '?preview=1' || '' }}
-        run: |
-          cd "${NC_ROOT:-.}"
-          if [ -n "$PREVIEW" ]; then echo "Previews of server apps are not available yet; merging the pull request deploys it."; exit 0; fi
-          # The image is built here, on the CI machine; the NexaCloud server only loads and runs it.
-          DF=Dockerfile
-          if [ ! -f Dockerfile ]; then curl -fsS https://app.nexaclouds.online/ci/dockerfile.mjs -o "$RUNNER_TEMP/ncdf.mjs" && node "$RUNNER_TEMP/ncdf.mjs" "$NC_NODE" > "$RUNNER_TEMP/Dockerfile.nexacloud"; DF="$RUNNER_TEMP/Dockerfile.nexacloud"; fi
+          if [ "$(echo "$res" | jq -r '.build.server // false')" != "true" ]; then
+            echo "::error::This project is not configured as a server app ($res)"; exit 1
+          fi
+          echo "$res" | jq -c '.vars // {}' > "$RUNNER_TEMP/nc-vars.json"
+          for k in $(jq -r 'keys[]' "$RUNNER_TEMP/nc-vars.json"); do
+            v=$(jq -r --arg k "$k" '.[$k]' "$RUNNER_TEMP/nc-vars.json")
+            echo "::add-mask::$v"
+          done
           jq -r 'to_entries[] | "\(.key)=\(.value|@sh)"' "$RUNNER_TEMP/nc-vars.json" > "$RUNNER_TEMP/nc.env"
-          ARGS=(--build-arg "NC_ENV_HASH=$(sha256sum "$RUNNER_TEMP/nc-vars.json" | cut -c1-64)")
-          for k in $(grep -oE '^[[:space:]]*ARG[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' "$DF" | awk '{print $2}' | sort -u); do
-            if jq -e --arg k "$k" 'has($k)' "$RUNNER_TEMP/nc-vars.json" >/dev/null; then ARGS+=(--build-arg "$k=$(jq -r --arg k "$k" '.[$k]' "$RUNNER_TEMP/nc-vars.json")"); fi
-          done
-          docker buildx build --platform linux/amd64 --provenance=false --sbom=false --load --secret id=ncenv,src="$RUNNER_TEMP/nc.env" "${ARGS[@]}" -t nexacloud-app:build -f "$DF" .
-          CFG=$(jq -cn --argjson n "$(cat nexacloud.json 2>/dev/null || echo null)" --argjson v "$(cat vercel.json 2>/dev/null || echo null)" '{nexacloud:$n,vercel:$v}' | base64 -w0)
-          OIDC=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
-          res=$(curl --fail-with-body -sS -X POST "https://app.nexaclouds.online/api/deploy/freenexanode0066/server?image=1" -H "Authorization: Bearer $OIDC")
-          id=$(echo "$res" | jq -r .deploymentId)
-          echo "Sending the image to NexaCloud (deployment $id)"
-          IMG="$RUNNER_TEMP/nc-image.tar"
-          docker save nexacloud-app:build -o "$IMG"
-          ls -lh "$IMG"
-          gzip -1 -c "$IMG" | curl --fail-with-body -sS -X POST -T - "$(echo "$res" | jq -r .uploadUrl)" -H "x-nc-deployment: $id" -H "x-nc-ticket: $(echo "$res" | jq -r .ticket)" -H "x-nc-config: $CFG" -H "content-type: application/gzip"
-          echo
-          for i in $(seq 1 60); do
-            sleep 5
-            OIDC=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
-            st=$(curl -sS "https://app.nexaclouds.online/api/deploy/freenexanode0066/server?id=$id" -H "Authorization: Bearer $OIDC")
-            state=$(echo "$st" | jq -r .state)
-            if [ "$state" = "ready" ]; then echo "$st" | jq -r .log | tail -n 20; echo "Live: https://freenexanode0066.nexaclouds.online"; echo "url=https://freenexanode0066.nexaclouds.online" >> "$GITHUB_OUTPUT"; exit 0; fi
-            if [ "$state" = "error" ]; then echo "$st" | jq -r .log | tail -n 80; echo "::error::$(echo "$st" | jq -r .error)"; exit 1; fi
-          done
-          echo "::error::The app did not start within 5 minutes"; exit 1
-      - uses: actions/setup-node@v4
-        if: env.NC_SERVER != 'true'
-        with: { node-version: "${{ env.NC_NODE }}" }
-      - name: Install
-        if: env.NC_SERVER != 'true'
+          echo "vars: $(jq -r 'keys|join(", ")' "$RUNNER_TEMP/nc-vars.json")"
+
+      - name: Build image
         run: |
-          cd "${NC_ROOT:-.}"
-          if [ "$NC_SKIP_INSTALL" = "true" ]; then echo "No install step"; exit 0; fi
-          if [ -n "$NC_INSTALL" ]; then bash -c "$NC_INSTALL"
-          elif [ -f package-lock.json ]; then npm ci
-          elif [ -f package.json ]; then npm install
-          else echo "No package.json: nothing to install"; fi
-      - name: Build
-        if: env.NC_SERVER != 'true'
-        run: |
-          cd "${NC_ROOT:-.}"
-          if [ -n "$NC_BUILD" ]; then bash -c "$NC_BUILD"
-          elif [ -f package.json ]; then npm run build --if-present
-          else echo "No build step"; fi
-      - name: Send to NexaCloud
-        if: env.NC_SERVER != 'true'
+          set -euo pipefail
+          echo "::group::docker build"
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false --sbom=false \
+            --secret id=ncenv,src="$RUNNER_TEMP/nc.env" \
+            --load \
+            -t nexacloud-app:build \
+            -f Dockerfile .
+          echo "::endgroup::"
+          img="$RUNNER_TEMP/image.tar"
+          docker save nexacloud-app:build -o "$img"
+          gzip -9 -c "$img" > "$img.gz"
+          ls -lh "$img" "$img.gz"
+
+      - name: Upload and wait for Live
         id: deploy
-        env:
-          PREVIEW: ${{ github.event_name == 'pull_request' && '?preview=1' || '' }}
         run: |
-          cd "${NC_ROOT:-.}"
-          OIDC=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
-          out="$NC_OUTPUT"
-          if [ -z "$out" ]; then for d in dist build out public .output/public _site; do if [ -f "$d/index.html" ]; then out="$d"; break; fi; done; fi
-          if [ -z "$out" ]; then out="."; fi
-          if [ ! -f "$out/index.html" ]; then echo "::error::No index.html in '$out'. Set the Output Directory in NexaCloud > Project > Settings > Build and Deployment."; exit 1; fi
-          echo "Publishing $out"
-          cd "$out"
-          args=(); while IFS= read -r f; do args+=(-F "${f#./}=@\"$f\""); done < <(find . -type f -not -path '*/.*' -not -path './node_modules/*' -o -type f -path './.well-known/*')
-          res=$(curl -sS -w '\n%{http_code}' -X POST "https://app.nexaclouds.online/api/deploy/freenexanode0066$PREVIEW" -H "Authorization: Bearer $OIDC" "${args[@]}")
-          code=$(echo "$res" | tail -n1); res=$(echo "$res" | sed '$d')
-          echo "$res"
-          if [ "$code" -ge 400 ]; then echo "::error::NexaCloud refused the deploy ($code): $(echo "$res" | jq -r '.error // .' 2>/dev/null)"; exit 1; fi
-          if [ "$(echo "$res" | jq -r '.skipped | length' 2>/dev/null)" != "0" ]; then echo "::notice::Left out (hidden or invalid names): $(echo "$res" | jq -r '.skipped | join(", ")')"; fi
-          echo "url=$(echo "$res" | jq -r .url)" >> "$GITHUB_OUTPUT"
-      - name: Report a failed build to NexaCloud
+          set -euo pipefail
+          oidc() {
+            curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value
+          }
+          img="$RUNNER_TEMP/image.tar.gz"
+          cfg=$(jq -cn --argjson n "$(cat nexacloud.json 2>/dev/null || echo null)" --argjson v "$(cat vercel.json 2>/dev/null || echo null)" '{nexacloud:$n,vercel:$v}' | base64 -w0)
+
+          create() {
+            local token=$1 res
+            res=$(curl --fail-with-body -sS -X POST "$DEPLOY_API/server?image=1" -H "Authorization: Bearer $token")
+            echo "$res"
+          }
+
+          token=$(oidc)
+          res=$(create "$token")
+          id=$(echo "$res" | jq -r .deploymentId)
+          echo "::notice::deployment $id"
+
+          uploaded=0
+          for attempt in $(seq 1 12); do
+            upload_url=$(echo "$res" | jq -r .uploadUrl)
+            ticket=$(echo "$res" | jq -r .ticket)
+            code=$(curl -sS -o "$RUNNER_TEMP/upload.out" -w '%{http_code}' -X POST -T "$img" "$upload_url" \
+              -H "x-nc-deployment: $id" -H "x-nc-ticket: $ticket" -H "x-nc-config: $cfg" \
+              -H "content-type: application/gzip" || true)
+            body=$(head -c 300 "$RUNNER_TEMP/upload.out" 2>/dev/null || true)
+            echo "upload attempt $attempt -> HTTP $code $body"
+            if [ "$code" = "200" ] || [ "$code" = "201" ] || [ "$code" = "204" ]; then uploaded=1; break; fi
+            if [ "$code" = "401" ] || [ "$code" = "403" ] || [ "$code" = "410" ]; then
+              echo "ticket expired, opening a new deployment"
+              token=$(oidc)
+              res=$(create "$token")
+              id=$(echo "$res" | jq -r .deploymentId)
+              echo "::notice::deployment $id (retry)"
+              sleep 10
+              continue
+            fi
+            sleep 45
+          done
+          if [ "$uploaded" != "1" ]; then
+            echo "::error::NexaCloud refused the image upload for ~25 minutes (platform side)"; exit 1
+          fi
+          echo "image accepted, waiting for the app to boot"
+
+          for i in $(seq 1 60); do
+            token=$(oidc)
+            st=$(curl -sS "$DEPLOY_API/server?id=$id" -H "Authorization: Bearer $token")
+            state=$(echo "$st" | jq -r .state)
+            case "$state" in
+              ready)
+                echo "$st" | jq -r .log | tail -n 20
+                echo "Live: https://$DOMAIN"
+                echo "url=https://$DOMAIN" >> "$GITHUB_OUTPUT"
+                for i in $(seq 1 10); do
+                  code=$(curl -sS -o /dev/null -w '%{http_code}' "https://$DOMAIN/healthz" || true)
+                  echo "healthz -> $code"
+                  [ "$code" = "200" ] && break
+                  sleep 6
+                done
+                exit 0 ;;
+              error)
+                echo "$st" | jq -r .log | tail -n 60
+                echo "::error::$(echo "$st" | jq -r .error)"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::The app did not start within 10 minutes"; exit 1
+
+      - name: Report failure
         if: failure()
         run: |
-          OIDC=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
-          curl -sS -X POST "https://app.nexaclouds.online/api/deploy/freenexanode0066/failed" -H "Authorization: Bearer $OIDC" || true
-      - name: Comment the preview URL
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh pr comment ${{ github.event.pull_request.number }} --body "NexaCloud preview: ${{ steps.deploy.outputs.url || steps.server.outputs.url || 'not available for server apps yet' }}"
+          oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
+          curl -sS -X POST "$DEPLOY_API/failed" -H "Authorization: Bearer $oidc" || true
