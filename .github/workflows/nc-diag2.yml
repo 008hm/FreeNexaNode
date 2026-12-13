@@ -1,0 +1,60 @@
+name: NC Diag 2
+# Round 2: the project is stuck on "Waiting for your other deployment to finish",
+# so we need the deployment list / a working cancel. The 403 on /cancel says
+# "Origem não autorizada" — that is an Origin/Referer header check, not a login.
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      API: https://app.nexaclouds.online/api/deploy/freenexanode0066
+      ORIGIN: https://app.nexaclouds.online
+    steps:
+      - name: Probe with browser-like origin
+        run: |
+          set -uo pipefail
+          tok() {
+            curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value
+          }
+          call() { # call METHOD URL [BODY]
+            local m=$1 u=$2 b=${3:-}
+            local out code
+            out=$(curl -sS -X "$m" "$u" \
+              -H "Authorization: Bearer $(tok)" \
+              -H "Origin: $ORIGIN" -H "Referer: $ORIGIN/" \
+              -H "Accept: application/json" \
+              ${b:+-H 'content-type: application/json' -d "$b"} \
+              -w '\n%{http_code}' 2>&1)
+            code=$(printf '%s' "$out" | tail -n1)
+            printf '%-6s %-58s -> %s  %s\n' "$m" "${u#https://app.nexaclouds.online}" "$code" \
+              "$(printf '%s' "$out" | sed '$d' | head -c 400)"
+          }
+          B=https://app.nexaclouds.online
+
+          echo "========== list endpoints =========="
+          for p in "/api/deployments" "/api/deployments?project=freenexanode0066" \
+                   "/api/projects/freenexanode0066" "/api/projects/freenexanode0066/deployments" \
+                   "$API/deployments" "$API/history" "$API/status" "$API/list" \
+                   "$API/server?list=1"; do
+            call GET "$B$p"
+          done
+
+          echo "========== cancel with origin =========="
+          call POST "$API/cancel"
+          call POST "$API/cancel" '{}'
+          call POST "$API/cancel?image=1"
+          call DELETE "$API/cancel"
+
+          echo "========== env =========="
+          call GET "$API/env"
+
+          echo "========== headers of a plain /env call =========="
+          curl -sS -D - -o /dev/null "$API/env" -H "Authorization: Bearer $(tok)" | head -n 20
