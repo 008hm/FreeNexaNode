@@ -53,20 +53,28 @@ jobs:
         id: gate
         run: |
           set -uo pipefail
+          oidc() {
+            curl -sS --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value
+          }
           # runner-disk down is what makes every deploy 503 with
           # "The server is unavailable right now". Poll it; do not build or
-          # create deployments while it is down.
+          # create deployments while it is down. Also log the queue lock ("wait")
+          # so the log shows both blockers clearing.
           ready=false
           for i in $(seq 1 45); do
             st=$(curl -sS --max-time 20 "$STATUS_API" 2>/dev/null || true)
             disk=$(printf '%s' "$st" | jq -r '[.components[]?|select(.id=="runner-disk")][0].status // "unknown"' 2>/dev/null)
             apps=$(printf '%s' "$st" | jq -r '.serverApps.down // -1' 2>/dev/null)
             total=$(printf '%s' "$st" | jq -r '.serverApps.total // -1' 2>/dev/null)
-            echo "check $i/45: runner-disk=$disk apps_down=$apps/$total"
+            env=$(curl -sS --max-time 20 -H "Authorization: Bearer $(oidc)" "$DEPLOY_API/env" 2>/dev/null || true)
+            wait=$(printf '%s' "$env" | jq -r '.wait // false' 2>/dev/null)
+            echo "check $i/45: runner-disk=$disk apps_down=$apps/$total queue_wait=$wait"
             if [ "$disk" = "up" ]; then ready=true; break; fi
             sleep 60
           done
           echo "ready=$ready" >> "$GITHUB_OUTPUT"
+          echo "queue_wait=$wait" >> "$GITHUB_OUTPUT"
           if [ "$ready" = "true" ]; then
             echo "::notice::app server healthy, deploying"
           else
